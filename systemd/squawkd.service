@@ -1,0 +1,32 @@
+[Unit]
+Description=squawkd (self-hosted ADS-B viewer)
+After=network-online.target dump1090-mutability.service
+Wants=network-online.target
+# If dump1090 isn't installed as a service, just remove the line above
+# and run squawkd alongside whatever feed you have.
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+# Optional: put OPENSKY_CLIENT_ID / OPENSKY_CLIENT_SECRET in this file
+# (chmod 600, owned by the user running the service).
+# Also a good place to override -lat/-lon via FLIGHT_TRACKER_LAT / _LON if desired.
+EnvironmentFile=-/etc/squawkd.env
+ExecStart=/usr/local/bin/squawkd \
+  -listen :8080 \
+  -dump1090 /run/dump1090-mutability/aircraft.json \
+  -cache /var/cache/squawkd \
+  -lat 34.05 \
+  -lon -118.25
+Restart=on-failure
+RestartSec=3
+# Sandbox
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/cache/squawkd
+
+[Install]
+WantedBy=multi-user.target
