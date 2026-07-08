@@ -5,7 +5,7 @@ Self-hosted ADS-B viewer. Single Go binary, embedded web UI, on-disk caching for
 ## What it does
 
 - Reads the live aircraft list that `dump1090-mutability` writes to `/run/dump1090-mutability/aircraft.json` every second.
-- Serves a Leaflet map at `http://<host>:8080/` showing each aircraft as an icon (cyan arrow for fixed-wing, orange rotor-cross for helicopters) labeled with callsign + ICAO hex.
+- Serves a Leaflet map at `http(s)://<host>:8443/` (default) showing each aircraft as an icon (cyan arrow for fixed-wing, orange rotor-cross for helicopters) labeled with callsign + ICAO hex.
 - Click any aircraft for a popup with **Tail #, Airline/Owner, Callsign, Country, Aircraft (make+model), Route, Altitude, Speed, Heading, VS, Squawk** (with human-readable label), plus a thumbnail photo and links to JetPhotos / Planespotters / FAA registry.
 - Enrichment data comes from the free [adsbdb.com](https://www.adsbdb.com/) API, cached on disk (default 7 days).
 - OpenStreetMap tiles and aircraft photos are proxied through the service and cached on disk (default 30 days), so the Pi touches upstreams sparingly.
@@ -133,16 +133,18 @@ go version   # should report 1.22 or newer
 squawkd/
 ├── cmd/squawkd/          entry point (main package)
 ├── internal/             private packages — not importable externally
+│   ├── config/           unified config.json loader (tracking + regions + https)
 │   ├── dump1090/         polls dump1090's aircraft.json
 │   ├── enrich/           adsbdb enrichment + classification + seed lists
 │   ├── flightaware/      FlightAware AeroAPI client + monthly budget cap
 │   ├── opensky/          OpenSky Network OAuth2 client
-│   ├── regions/          named bounding-box loader
-│   ├── sightings/        auto-classifier worker + JSONL sighting log
+│   ├── photos/           aircraft photo proxy + on-disk cache
+│   ├── regions/          GeoJSON polygons + ray-cast point-in-polygon
 │   ├── server/           HTTP handlers + embedded web assets
 │   │   └── web/            HTML/JS/CSS served via go:embed
+│   ├── sightings/        auto-classifier worker + in-memory session tracking
 │   ├── tiles/            OSM tile proxy + on-disk cache
-│   └── photos/           aircraft photo proxy + on-disk cache
+│   └── tracks/           SQLite session + path-point store (+ prune)
 ├── systemd/              systemd unit file
 ├── Makefile              native + cross-compile targets
 ├── go.mod                module = squawkd
@@ -182,27 +184,31 @@ Defaults work when `dump1090-mutability` is installed locally:
 
 ```bash
 ./squawkd
-# then open http://localhost:8080/
+# then open http://localhost:8443/   (HTTP if no https.fqdn in config; HTTPS otherwise)
 ```
 
 ### Flags
 
 | Flag | Default | Notes |
 |------|---------|-------|
-| `-listen` | `:8080` | HTTP listen address |
+| `-listen` | `:8443` | Main listen address. TLS when `https.fqdn` is set in the config, plain HTTP otherwise. |
+| `-acme-listen` | `:8080` | Plain-HTTP listener for Let's Encrypt HTTP-01 challenges + redirect to HTTPS. External :80 must NAT to this port. |
+| `-config` | `<cache>/config.json` | Path to the unified config (tracking + regions + https). Auto-created on first run. |
+| `-https-fqdn` | _(config)_ | FQDN to request a Let's Encrypt cert for. Overrides `https.fqdn`. |
+| `-https-email` | _(config)_ | Contact email for LE account registration. Overrides `https.email`. |
+| `-tracked-object-retention` | _(config; default 7 d)_ | Override `tracking.retention`. |
 | `-dump1090` | `/run/dump1090-mutability/aircraft.json` | Path to aircraft.json |
 | `-poll` | `1s` | Re-read interval |
-| `-cache` | `~/.cache/squawkd` | Disk cache directory |
+| `-cache` | `~/.cache/squawkd` | Disk cache directory (also holds `tracks.sqlite` + `autocert/`) |
 | `-enrich-ttl` | `168h` (7 days) | TTL for adsbdb lookups |
 | `-tile-ttl` | `720h` (30 days) | TTL for OSM tiles |
 | `-photo-ttl` | `720h` | TTL for aircraft photos |
 | `-lat`, `-lon` | `34.05`, `-118.25` | Initial map center |
-| `-user-agent` | `squawkd/1.0 (self-hosted)` | Sent to OSM / adsbdb |
+| `-user-agent` | `squawkd/1.2 (self-hosted)` | Sent to OSM / adsbdb |
 | `-opensky-client-id` | `$OPENSKY_CLIENT_ID` | OpenSky OAuth2 client ID (enables observed-flight fallback) |
 | `-opensky-client-secret` | `$OPENSKY_CLIENT_SECRET` | OpenSky OAuth2 client secret |
 | `-flightaware-key` | `$FLIGHTAWARE_API_KEY` | FlightAware AeroAPI key (enables authoritative on-click lookups) |
 | `-flightaware-budget` | `$FLIGHTAWARE_BUDGET_USD` (default 1.0) | Monthly FlightAware spend cap in USD |
-| `-regions` | `<cache>/regions.json` | Path to the region config file (see *Region overflight tracking* below) |
 
 ### OpenSky Network integration (optional, recommended)
 
@@ -260,57 +266,180 @@ Without FlightAware, squawkd still works fine using only adsbdb + OpenSky. The "
 
 ---
 
-## Region overflight tracking
+## Config file
 
-squawkd can log a sighting every time a non-civilian aircraft enters a user-defined geographic region. Useful for "was there anything overhead around 3 AM last Tuesday?" style questions, or for noticing unusual aerial activity over a specific neighborhood.
-
-### Config file
-
-Path: `~/.cache/squawkd/regions.json` (override with `-regions /path/to/file.json`).
-
-Auto-created on first run with a default entry (Nikumaroro — the Pacific atoll where Amelia Earhart is theorized to have gone down — a placeholder that will never match, so the system is quiet until you add real regions).
-
-Format: a JSON array of axis-aligned lat/lon bounding boxes in WGS-84 degrees.
+Everything beyond CLI flags lives in `~/.cache/squawkd/config.json` (auto-created on first run; override with `-config /path/to/file.json`). Edits take effect on the next `squawkd` restart.
 
 ```json
-[
-  {"name": "Glendora",  "n": 34.175, "s": 34.105, "e": -117.825, "w": -117.900},
-  {"name": "Pasadena",  "n": 34.175, "s": 34.127, "e": -118.07,  "w": -118.19},
-  {"name": "My House",  "n": 34.144, "s": 34.138, "e": -117.865, "w": -117.875}
-]
+{
+  "tracking": {
+    "entities": ["military", "fire", "police", "federal non-civilian"],
+    "sample_interval": "30s",
+    "retention": "168h"
+  },
+  "region_color": "#fc3",
+  "https": {
+    "fqdn": "",
+    "email": ""
+  },
+  "regions": {
+    "type": "FeatureCollection",
+    "features": [
+      { "type": "Feature",
+        "properties": { "name": "My House", "fallback": false, "color": "#ff0000" },
+        "geometry": { "type": "Polygon", "coordinates": [[[-117.874,34.139],[-117.874,34.147],[-117.857,34.147],[-117.857,34.139],[-117.874,34.139]]] }
+      }
+    ]
+  },
+  "classifications": {
+    "rules": [
+      { "name": "fire",                 "match_operator": "\\bfire\\b|cal ?fire|forest service|\\busfs\\b|aerial firefight|tanker \\d+" },
+      { "name": "federal non-civilian", "match_operator": "\\bcbp\\b|...|\\bdhs\\b|...", "exclude_operator": "dhs operations" },
+      { "name": "police",               "match_operator": "\\bpolice\\b|sheriff|...|law enforcement" },
+      { "name": "military",             "match_operator": "\\bair ?force\\b|\\barmy\\b|..." },
+      { "name": "cargo",                "match_operator": "\\bcargo\\b|fedex|\\bdhl\\b|..." }
+    ],
+    "hex_overrides": {
+      "a1f48f": "police"
+    }
+  }
+}
 ```
 
-- `n` / `s` = north / south latitude. `n` must be > `s`.
-- `e` / `w` = east / west longitude. `e` must be > `w` (in the western hemisphere both are negative, e.g. `e = -117.825` is east of `w = -117.900`).
-- `name` is freeform — appears verbatim in the sightings log and the panel's Region column.
+### `tracking`
 
-Edits take effect on the next `squawkd` restart.
+- **`entities`** — categories for which squawkd opens tracking sessions. Valid values: `military`, `fire`, `police`, `federal non-civilian`, `cargo`, `commercial`, `private`.
+- **`sample_interval`** — how often each open session records a position sample (default 30 s). Finer = smoother path but more rows.
+- **`retention`** — how long finalized sessions + their path points live before the prune job deletes them (default 7 days). Prune runs at startup and every 24 h.
 
-### Matching behavior
+### `regions`
 
-Every ~10 seconds the auto-classifier looks at all currently-tracked aircraft. For each one already classified as `police`, `fire`, or `military`, it checks the aircraft's position against every configured region. When it enters **any** region, an `overflight` sighting is written to `~/.cache/squawkd/sightings.ndjson` with a `regions` array listing every region that currently contains the position (so overlapping boxes are handled correctly).
+A [GeoJSON](https://geojson.org/) `FeatureCollection`. Each feature is a `Polygon` (outer ring + optional holes) or `MultiPolygon`; coordinates are `[lon, lat]` in WGS-84. Feature properties:
 
-Cooldown: the same (hex, region-set) pair will only log again after **5 minutes**, so a helicopter loitering over a region doesn't spam the log.
+- **`name`** — freeform; appears verbatim in the session's `regions` array and the panel's Regions column.
+- **`fallback`** — when `true`, the region only contributes its name if no specific (non-fallback) region also matched at that point. Useful for a broad catch-all like "San Gabriel Valley" that shouldn't double up with a specific "Home" region nested inside it.
+- **`color`** — optional CSS color for this region's polygon; overrides the top-level `region_color` default.
 
-Cargo is deliberately excluded — only law enforcement, fire, and military overflights are logged.
+Grab city-boundary polygons from OpenStreetMap (e.g. `https://nominatim.openstreetmap.org/search?q=<city>&polygon_geojson=1&format=json`) or sketch your own on <https://geojson.io/>.
 
-### Sightings log schema
+### `region_color`
 
-One JSON object per line in `~/.cache/squawkd/sightings.ndjson`:
+Default CSS color for every region polygon's stroke + fill. Any value Leaflet accepts works — `"black"`, `"#000000"`, `"rgb(255,128,0)"`. Per-feature `color` properties override.
+
+### `https`
+
+When `fqdn` is non-empty, squawkd serves TLS on `-listen` (default `:8443`) and automatically acquires / renews a Let's Encrypt certificate for that name. See *HTTPS with Let's Encrypt* below.
+
+### `classifications`
+
+Drives the operator-text → category classifier. The full pre-1.2 pattern set was hard-coded inside the binary; from 1.2 it's user-editable JSON, with optional per-region scoping.
+
+The section has two parts:
+
+- **`rules`** — an ordered list. Each rule has a free-form `name` (the resulting category), a `match_operator` regex, an optional `exclude_operator` regex, and an optional `regions` array.
+- **`hex_overrides`** — a `{ "<lowercase hex>": "<category>" }` map for one-off airframe IDs that can't be inferred from operator text (e.g. a confirmed police helicopter whose registered owner is anonymous).
+
+#### Matching semantics
+
+For each airframe the classifier walks the rule list in order. The first rule wins where:
+
+1. `match_operator` (case-insensitive) matches the airframe's owner / operator / type blob, **and**
+2. `exclude_operator` (if present) does **not** match, **and**
+3. `regions` is empty (global rule), **or** the airframe's current position is inside at least one of the named GeoJSON regions defined under `regions` above.
+
+Rule order is significant. The defaults check **fire** before **federal non-civilian** before **police** because USFS firefighting ops contain "Forest Service" (which would otherwise look federal) and CBP descriptions sometimes contain "customs" (which would otherwise look like police).
+
+Categories are free-form strings. You can add `"LASD"` or `"los_angeles_police"` and add it to `tracking.entities` to open sessions for it. Categories outside the built-in set (`commercial`, `cargo`, `military`, `police`, `fire`) get default styling on the map / log panel — see *Front-end styling* below.
+
+#### Per-region rules
+
+A rule with a non-empty `regions` array only fires when the airframe is currently inside one of those named regions (matched against the GeoJSON polygons in the `regions` section). Useful for narrow, localized categories that would over-match if applied globally — e.g. an `"LASD"` rule keyed off `\blasd\b` should only apply to airframes flying over LA County polygons, not to a random charter named "Lasd Aviation" on the other side of the country.
 
 ```json
-{"ts":"2026-04-14T09:12:30Z","hex":"a1f48f","callsign":"N765LA","tail":"N765LA","category":"police","operator":"LAPD Air Support","source":"seed+flightaware","event":"initial id","regions":[],"lat":34.06,"lon":-118.25,"altitude":1500,"speed":95,"track":270}
-{"ts":"2026-04-14T09:47:12Z","hex":"a1f48f","callsign":"N765LA","tail":"N765LA","category":"police","operator":"LAPD Air Support","source":"seed+flightaware","event":"overflight","regions":["Glendora"],"lat":34.142,"lon":-117.865,"altitude":1200,"speed":78,"track":95}
+{
+  "name": "LASD",
+  "match_operator": "los angeles county sheriff|\\blasd\\b",
+  "regions": ["los_angeles_county"]
+}
 ```
 
-Query it directly (`grep`, `jq`) or through the HTTP API:
+The set of regions an airframe is "in" is determined at the moment classification runs (typically the first scan tick after the airframe appears with a known position). Once cached, the category is sticky — the LASD ship stays tagged LASD even after it crosses out of the polygon.
+
+The manual FlightAware-lookup popup (`/api/flightaware`) runs **without** positional context, so only global rules (empty `regions`) can fire there. Region-scoped rules apply only in the live auto-classifier scan path. If you need a category to apply on manual click too, leave its `regions` field empty.
+
+#### Migration & defaults
+
+A pre-1.2 config file (no `classifications` section) is auto-upgraded on first load: the default rule set is dropped in and the file rewritten so you can edit it. The defaults reproduce the old hardcoded patterns with one bug fix — *"DHS Operations, LLC"* (a private logistics firm that incorrectly tripped `\bdhs\b`) is excluded from the federal non-civilian rule.
+
+To opt out of all rules, set `"rules": []` explicitly — the migration only fires if the section is entirely absent.
+
+#### Hex overrides
+
+The `hex_overrides` map is consulted *before* rules and *before* the immutable military hex blocks (US DoD, UK MoD, etc.) hard-coded in the binary. Use it to force-classify a specific airframe that the rules can't catch:
+
+```json
+"hex_overrides": {
+  "a1f48f": "police",
+  "ae1234": "fire"
+}
+```
+
+Hex keys are case-insensitive; values are arbitrary category names.
+
+#### Front-end styling
+
+The map icons + log-panel badges have CSS classes for the built-in categories (`commercial`, `cargo`, `military`, `police`, `fire`). Custom categories like `"LASD"` will fall through to default styling — they still appear in the log panel and open sessions correctly, they just won't have a custom color until you add a `.cat-lasd { … }` rule to `internal/server/web/style.css` and rebuild.
+
+---
+
+## Tracking sessions
+
+Every ~10 seconds the auto-classifier walks the live aircraft list. For every airframe whose classified category is in `tracking.entities` it opens an in-memory session — first-seen timestamp, last-seen timestamp, unioned set of regions the aircraft has flown through, and the most recent `(lat, lon, alt, speed, track)`. At each `sample_interval` boundary it appends a path point to the on-disk SQLite store. When the aircraft has been absent from the feed for **15 minutes** the session closes.
+
+Sessions and their path points live in `~/.cache/squawkd/tracks.sqlite` (modernc.org/sqlite — pure Go, no CGO):
+
+```sql
+sessions(id, hex, callsign, tail, category, operator, source,
+         start_ts, end_ts, regions, last_lat, last_lon, last_alt, last_spd, last_trk)
+path_points(session_id, ts, lat, lon, altitude, speed, track)
+```
+
+Query with `sqlite3 ~/.cache/squawkd/tracks.sqlite` or through the HTTP API:
 
 ```bash
-curl -s http://localhost:8080/api/sightings | jq .
-curl -s 'http://localhost:8080/api/sightings?event=overflight' | jq .
+curl -sk https://<fqdn>/api/sightings | jq .
+curl -sk https://<fqdn>/api/sessions/42/path | jq .
 ```
 
-The web UI's **Non-Civilian Sightings** button (top-left corner of the map) opens a docked panel with the same data, sortable by any column, paginated by day, with clickable hex links (→ adsbexchange) and clickable positions (→ map zoom).
+The web UI's **Tracked Aircraft Activity Log** button opens a docked panel with the same data, sortable by any column, paginated by day, with clickable hex links (→ adsbexchange) and clickable positions (→ map zoom). Each row has a **Show Path** checkbox — tick it to draw the session's path on the map in bright orange, labeled with the aircraft's tail number or callsign. On phones and tablets the panel covers the whole viewport; on a landscape computer display it takes 70 % of the width and leaves the map visible alongside.
+
+---
+
+## HTTPS with Let's Encrypt
+
+Setting `https.fqdn` in the config turns on built-in TLS with automatic certificate acquisition and renewal via the ACME HTTP-01 challenge (Go's `golang.org/x/crypto/acme/autocert`). No cron, no certbot — renewal happens in-process on every TLS handshake when the cached cert is within 30 days of expiring.
+
+```json
+"https": {
+  "fqdn":  "squawk.example.com",
+  "email": "you@example.com"
+}
+```
+
+**Port-forwarding requirements** on whatever router / firewall fronts the Pi:
+
+1. External **TCP :80 → Pi `-acme-listen`** (default `:8080`). Let's Encrypt always validates HTTP-01 on public port 80, so this forward is mandatory. Using a non-privileged internal port keeps squawkd out of the way of anything else already on :80 (e.g. `dump1090-mutability`'s `lighttpd`).
+2. External **TCP :443 → Pi `-listen`** (default `:8443`). This lets users visit `https://<fqdn>/` (no port) — the ACME listener will also `301` any plain-HTTP traffic to that URL.
+
+Cert + account data is cached under `<cache>/autocert/` (mode 0700). Delete that directory to force a fresh issuance from scratch.
+
+Without `https.fqdn` squawkd serves plain HTTP on `-listen` and skips autocert entirely — useful for local testing or behind a separate reverse proxy that's doing TLS termination.
+
+---
+
+## Dynamic DNS (optional)
+
+If the box is on a residential connection and the `https.fqdn` hostname needs to track a changing public IP, any Linux dyndns client works — `ddclient`, `inadyn`, or the Go-based `qdm12/ddns-updater`. `ddclient` speaks Namecheap's protocol natively; once the domain's Dynamic DNS toggle is on in the registrar dashboard, a ~10-line `/etc/ddclient.conf` (protocol, login=domain, password=DynDNS-password, hostname) covers it.
 
 ---
 
@@ -352,7 +481,9 @@ Edit `/etc/systemd/system/squawkd.service` to change the listen port, user, lat/
 | GET | `/api/aircraft` | Current snapshot of tracked aircraft from `dump1090` |
 | GET | `/api/enrich?hex=&cs=` | Aircraft + route + classification from adsbdb (+OpenSky fallback if configured) |
 | GET | `/api/flightaware?ident=&hex=` | Live flight status via FlightAware AeroAPI (rate-limited, budget-capped). Returns 402 `flightaware_over_budget` when the monthly cap is hit |
-| GET | `/api/sightings?limit=&event=` | Non-civilian sightings log (JSONL rendered as array). Filter by `event` (`initial id` / `overflight`) |
+| GET | `/api/sightings?limit=` | Tracking-session log (JSON array). Finalized sessions from SQLite plus any currently-open live sessions (no `end_ts`). |
+| GET | `/api/sessions/{id}/path` | Ordered path samples `[{ts,lat,lon,altitude,speed,track}, …]` for the given session. |
+| GET | `/api/regions` | The GeoJSON FeatureCollection of configured regions (for rendering + debugging). |
 | GET | `/tile/{z}/{x}/{y}.png` | OSM tile proxy, disk-cached 30d |
 | GET | `/photo?url=<urlencoded>` | Aircraft photo proxy, disk-cached 30d. Only allow-listed hosts: planespotters.net, jetphotos.com, airport-data.com |
 
@@ -360,16 +491,19 @@ Example uses:
 
 ```bash
 # What's in the air right now?
-curl -s http://localhost:8080/api/aircraft | jq '.aircraft | length'
+curl -sk https://localhost:8443/api/aircraft | jq '.aircraft | length'
 
-# Everything non-civilian logged this session
-curl -s http://localhost:8080/api/sightings | jq '.[]'
+# Every tracked session (finalized + currently live)
+curl -sk https://localhost:8443/api/sightings | jq '.[]'
 
-# Just region overflights
-curl -s 'http://localhost:8080/api/sightings?event=overflight' | jq '.[]'
+# Only sessions currently in progress (no end_ts yet)
+curl -sk https://localhost:8443/api/sightings | jq '.[] | select(.end_ts == null)'
+
+# The path of session #42
+curl -sk https://localhost:8443/api/sessions/42/path | jq '.[] | [.ts, .lat, .lon]'
 
 # Check monthly FlightAware spend
-curl -s http://localhost:8080/api/config | jq '{cost: .flightaware_cost, budget: .flightaware_budget, blocked: .flightaware_over_budget}'
+curl -sk https://localhost:8443/api/config | jq '{cost: .flightaware_cost, budget: .flightaware_budget, blocked: .flightaware_over_budget}'
 ```
 
 ## Architecture
@@ -380,14 +514,19 @@ curl -s http://localhost:8080/api/config | jq '{cost: .flightaware_cost, budget:
                                                       | poll every 1s
                                                       |
                                                [ squawkd (Go) ]
-                                                 ├── embedded web UI
-                                                 ├── /api/aircraft         (live dump1090 snapshot)
-                                                 ├── /api/enrich           → adsbdb.com          (disk cache 7d)
-                                                 │                          → opensky-network.org (if creds)
-                                                 ├── /api/flightaware      → aeroapi.flightaware.com (on-click, budget-capped)
-                                                 ├── /api/sightings        (local JSONL log)
-                                                 ├── /tile/{z}/{x}/{y}.png → tile.openstreetmap.org (disk cache 30d)
-                                                 └── /photo?url=           → planespotters / jetphotos / airport-data (disk cache 30d)
+                                                 ├── embedded web UI (TLS on :8443 when https.fqdn set)
+                                                 ├── /api/aircraft               (live dump1090 snapshot)
+                                                 ├── /api/enrich                 → adsbdb.com          (disk cache 7d)
+                                                 │                                → opensky-network.org (if creds)
+                                                 ├── /api/flightaware            → aeroapi.flightaware.com (on-click, budget-capped)
+                                                 ├── /api/sightings              (tracks.sqlite: sessions + live in-memory merge)
+                                                 ├── /api/sessions/{id}/path     (tracks.sqlite: path samples)
+                                                 ├── /api/regions                (config.json: GeoJSON FeatureCollection)
+                                                 ├── /tile/{z}/{x}/{y}.png       → tile.openstreetmap.org (disk cache 30d)
+                                                 ├── /photo?url=                 → planespotters / jetphotos / airport-data (disk cache 30d)
+                                                 └── :8080                       ACME HTTP-01 challenges + http→https redirect
+                                                      ↕ autocert
+                                                     acme-v02.api.letsencrypt.org
 ```
 
 ---

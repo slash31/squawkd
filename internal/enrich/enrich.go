@@ -6,7 +6,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -280,29 +279,10 @@ func (e *Enricher) Lookup(hex, callsign string) EnrichResult {
 	}
 }
 
-// ClassifyOperator maps an operator/owner string to a category. Returns ""
-// if no confident match (treat as "commercial" default client-side).
-func ClassifyOperator(text string) string {
-	s := strings.ToLower(text)
-	switch {
-	case firePattern.MatchString(s):
-		return "fire"
-	case policePattern.MatchString(s):
-		return "police"
-	case militaryPattern.MatchString(s):
-		return "military"
-	case cargoPattern.MatchString(s):
-		return "cargo"
-	}
-	return ""
-}
-
-var (
-	firePattern     = regexp.MustCompile(`\bfire\b|cal ?fire|forest service|\busfs\b|aerial firefight|tanker \d+`)
-	policePattern   = regexp.MustCompile(`\bpolice\b|sheriff|highway patrol|\blapd\b|\blasd\b|\bchp\b|customs|border patrol|law enforcement|\bcbp\b|\bfbi\b|\bdea\b|\batf\b|\bice\b`)
-	militaryPattern = regexp.MustCompile(`\bair ?force\b|\barmy\b|\bnavy\b|marine corps|coast guard|national guard|\busaf\b|\busmc\b|\busn\b|\bmilitary\b|\bnato\b|royal air force|\braf\b|bundeswehr|luftwaffe|jasdf|jgsdf|defense forces|ministry of defen[cs]e|dept\.? of defen[cs]e`)
-	cargoPattern    = regexp.MustCompile(`\bcargo\b|\bfreight\b|\bexpress\b|\blogistics\b|kalitta|atlas air|cargolux|fedex|ups airlines|\bdhl\b|nippon cargo|polar air cargo|ameriflight`)
-)
+// Operator-text classification lives on Classifier (classifier.go), built
+// from the user-editable "classifications" section of config.json. The old
+// package-level ClassifyOperator + hardcoded regex vars are gone — call
+// (*Classifier).Classify(text, activeRegions) instead.
 
 // openskyRoute queries OpenSky for recent flights for this hex and resolves
 // airport ICAO codes into full Airport objects via adsbdb.

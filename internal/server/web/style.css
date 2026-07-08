@@ -4,9 +4,11 @@ body { background: #000; color: #ccc; font-family: sans-serif; }
   position: absolute; top: 0; right: 0; bottom: 0; left: 0;
   transition: left 180ms ease;
 }
-body.panel-open #map { left: 520px; }
-@media (max-width: 900px) {
-  body.panel-open #map { left: 100%; } /* mobile: panel covers map */
+/* Default (phones / tablets / portrait): panel covers the full viewport. */
+body.panel-open #map { left: 100%; }
+/* Computer-class screens in landscape: panel takes 70%, map takes the rest. */
+@media (orientation: landscape) and (min-width: 900px) {
+  body.panel-open #map { left: 70vw; }
 }
 
 #info {
@@ -28,7 +30,7 @@ body.panel-open #map { left: 520px; }
 #budget-banner.visible { display: block; }
 
 #sightings-btn {
-  position: absolute; top: 10px; left: 10px; z-index: 1000;
+  position: absolute; bottom: 25px; left: 10px; z-index: 1000;
   background: #1a1a1a; color: #fff; border: 1px solid #444;
   padding: 7px 12px; font: 12px ui-monospace,monospace; font-weight: bold;
   border-radius: 4px; cursor: pointer;
@@ -39,11 +41,14 @@ body.panel-open #sightings-btn { display: none; }
 
 #sightings-panel {
   position: absolute; top: 0; left: 0; bottom: 0;
-  width: 520px; max-width: 100vw;
+  width: 100vw;
   background: #111; color: #ddd; border-right: 1px solid #444;
   box-shadow: 2px 0 14px rgba(0,0,0,0.6);
   z-index: 2000; display: flex; flex-direction: column;
   font: 12px ui-monospace,monospace;
+}
+@media (orientation: landscape) and (min-width: 900px) {
+  #sightings-panel { width: 70vw; }
 }
 #sightings-panel.hidden { display: none; }
 #sightings-header {
@@ -86,8 +91,18 @@ body.panel-open #sightings-btn { display: none; }
   cursor: pointer; user-select: none; font-weight: bold;
 }
 #sightings-body th:hover { background: #2a2a2a; }
+#sightings-body th.no-sort { cursor: default; }
+#sightings-body th.no-sort:hover { background: #222; }
 #sightings-body th .sort-arrow { color: #888; margin-left: 4px; }
 #sightings-body tr:hover td { background: #1a1a1a; }
+#sightings-body input.path-toggle { cursor: pointer; accent-color: #ff8800; }
+
+.leaflet-tooltip.path-label {
+  background: rgba(0,0,0,0.78); color: #ff8800; border: 1px solid #ff8800;
+  font: bold 12px ui-monospace,monospace; padding: 2px 6px;
+  box-shadow: 0 1px 4px rgba(0,0,0,0.6); white-space: nowrap;
+}
+.leaflet-tooltip.path-label::before { display: none; } /* kill the default arrow */
 
 .cat-police   { color: #7aa6ff; }
 .cat-military { color: #ccc; background: #000; padding: 1px 6px; border-radius: 3px; }
@@ -98,6 +113,20 @@ body.panel-open #sightings-btn { display: none; }
 .region-tag {
   color: #fc3; background: rgba(255,204,51,0.12);
   padding: 1px 6px; border-radius: 3px; font-weight: bold;
+}
+
+.live {
+  color: #0f0; font-weight: bold;
+  background: rgba(0,255,0,0.08); padding: 1px 6px; border-radius: 3px;
+}
+.live::before { content: "● "; color: #0f0; }
+
+.region-label { background: none; border: none; }
+.region-label div {
+  color: #fc3; font: bold 11px ui-monospace,monospace;
+  text-shadow: 1px 1px 2px #000; white-space: nowrap;
+  transform: translate(4px, 4px);
+  background: rgba(0,0,0,0.55); padding: 1px 5px; border-radius: 2px;
 }
 
 .plane { background: none; border: none; }

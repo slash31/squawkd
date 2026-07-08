@@ -1,35 +1,39 @@
 package server
 
 import (
-	"bufio"
 	"embed"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"squawkd/internal/config"
 	"squawkd/internal/dump1090"
 	"squawkd/internal/enrich"
 	"squawkd/internal/flightaware"
 	"squawkd/internal/photos"
+	"squawkd/internal/sightings"
 	"squawkd/internal/tiles"
+	"squawkd/internal/tracks"
 )
 
 //go:embed web
 var webFS embed.FS
 
 type Server struct {
-	Poller        *dump1090.Poller
-	Enricher      *enrich.Enricher
-	Tiles         *tiles.TileCache
-	Photos        *photos.PhotoCache
+	Poller         *dump1090.Poller
+	Enricher       *enrich.Enricher
+	Classifier     *enrich.Classifier
+	Tiles          *tiles.TileCache
+	Photos         *photos.PhotoCache
 	FlightAware   *flightaware.Client
-	SightingsPath string
-	Lat, Lon      float64
+	Tracks         *tracks.Store
+	AutoClassifier *sightings.AutoClassifier
+	Config         *config.Config
+	Lat, Lon       float64
 }
 
 func (s *Server) Routes() http.Handler {
@@ -40,6 +44,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/flightaware", s.handleFlightAware)
 	mux.HandleFunc("/api/config", s.handleConfig)
 	mux.HandleFunc("/api/sightings", s.handleSightings)
+	mux.HandleFunc("/api/sessions/", s.handleSession) // /api/sessions/{id}/path
+	mux.HandleFunc("/api/regions", s.handleRegions)
 	mux.HandleFunc("/tile/", s.handleTile)
 	mux.HandleFunc("/photo", s.Photos.ServePhoto)
 
@@ -49,9 +55,6 @@ func (s *Server) Routes() http.Handler {
 	}
 	fileServer := http.FileServer(http.FS(sub))
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Embedded assets change only across binary rebuilds. Tell browsers to
-		// revalidate every request so users don't get stuck on a cached app.js
-		// after a squawkd upgrade.
 		w.Header().Set("Cache-Control", "no-cache")
 		fileServer.ServeHTTP(w, r)
 	}))
@@ -103,6 +106,16 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			out["flightaware_last_check"] = last.UTC()
 		}
 	}
+	if s.Config != nil {
+		out["tracking"] = map[string]any{
+			"entities":        s.Config.Tracking.Entities,
+			"sample_interval": s.Config.Tracking.SampleInterval.Std().String(),
+			"retention":       s.Config.Tracking.Retention.Std().String(),
+		}
+		if s.Config.RegionColor != "" {
+			out["region_color"] = s.Config.RegionColor
+		}
+	}
 	_ = json.NewEncoder(w).Encode(out)
 }
 
@@ -121,7 +134,7 @@ func (s *Server) handleFlightAware(w http.ResponseWriter, r *http.Request) {
 	if err == flightaware.ErrOverBudget {
 		cost, budget, _, _ := s.FlightAware.BudgetStatus()
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusPaymentRequired) // 402
+		w.WriteHeader(http.StatusPaymentRequired)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"error":        "flightaware_over_budget",
 			"monthly_cost": cost,
@@ -133,20 +146,18 @@ func (s *Server) handleFlightAware(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	// Classify from FA data and persist the category override if it's
-	// anything other than plain commercial. Once set, the category lives
-	// in enrich.json forever and only updates when this endpoint runs again.
 	var classification *enrich.ClassEntry
 	if fl != nil && hex != "" {
-		// FA's operator is an ICAO airline-style code (e.g. "LAPD", "NGT").
-		// Combine with adsbdb's registered owner and aircraft type for best
-		// chance of matching police/fire/military/cargo patterns.
 		owner := ""
 		if ac := s.Enricher.FetchAircraft(hex); ac != nil {
 			owner = ac.RegisteredOwner
 		}
 		blob := owner + " " + fl.Operator + " " + fl.Type
-		if cat := enrich.ClassifyOperator(blob); cat != "" {
+		// Manual FA-lookup endpoint runs without positional context, so
+		// only global classification rules can fire here. Region-scoped
+		// rules (e.g. "LASD only when over LA County") apply only in the
+		// auto-classifier's live scan path.
+		if cat := s.Classifier.Classify(blob, nil); cat != "" {
 			classification = &enrich.ClassEntry{
 				Category:  cat,
 				Operator:  firstNonEmpty(owner, fl.Operator),
@@ -170,8 +181,10 @@ func (s *Server) handleFlightAware(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleSightings returns the last N non-civilian sightings as JSONL.
-// Query params: ?limit=100 (default 200, max 2000), ?event=glendora_overflight (optional filter).
+// handleSightings returns finalized sessions from the tracks database
+// (newest last in the returned array, to match the file-append order of
+// the old NDJSON log) merged with any live sessions currently held by the
+// auto-classifier. Live sessions have `end_ts` absent.
 func (s *Server) handleSightings(w http.ResponseWriter, r *http.Request) {
 	limit := 200
 	if l := r.URL.Query().Get("limit"); l != "" {
@@ -179,41 +192,72 @@ func (s *Server) handleSightings(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	eventFilter := r.URL.Query().Get("event")
 
-	f, err := os.Open(s.SightingsPath)
-	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte("[]"))
+	var finalized []tracks.Session
+	if s.Tracks != nil {
+		list, err := s.Tracks.ListFinalized(limit)
+		if err != nil {
+			http.Error(w, "query: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		// ListFinalized returns newest-first; the UI's prior ordering was
+		// append-order (oldest first). Reverse to keep frontend logic stable.
+		for i := len(list) - 1; i >= 0; i-- {
+			finalized = append(finalized, list[i])
+		}
+	}
+
+	var active []tracks.Session
+	if s.AutoClassifier != nil {
+		active = s.AutoClassifier.ActiveSessions()
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	all := append(finalized, active...)
+	_ = json.NewEncoder(w).Encode(all)
+}
+
+// handleSession handles `/api/sessions/{id}/path`. Returns the sampled
+// path points for the given session, ordered by timestamp ascending. For
+// active (in-memory) sessions the same query works — the rows have been
+// flushed to SQLite at every sample.
+func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/sessions/")
+	parts := strings.Split(rest, "/")
+	if len(parts) < 2 || parts[1] != "path" {
+		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	defer f.Close()
-
-	// Simple approach: read entire file, return last N. File is small (one
-	// JSON line per non-civilian sighting; over a year you might see
-	// low-thousands of lines).
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	var lines []string
-	for scanner.Scan() {
-		line := scanner.Text()
-		if eventFilter != "" && !strings.Contains(line, `"event":"`+eventFilter+`"`) {
-			continue
-		}
-		lines = append(lines, line)
+	id, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil {
+		http.Error(w, "bad session id", http.StatusBadRequest)
+		return
 	}
-	if len(lines) > limit {
-		lines = lines[len(lines)-limit:]
+	if s.Tracks == nil {
+		http.Error(w, "tracks store unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	points, err := s.Tracks.GetPath(id)
+	if err != nil {
+		http.Error(w, "query: "+err.Error(), http.StatusInternalServerError)
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte("["))
-	for i, l := range lines {
-		if i > 0 {
-			w.Write([]byte(","))
-		}
-		w.Write([]byte(l))
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(points)
+}
+
+// handleRegions hands the raw GeoJSON FeatureCollection from the config
+// back to the frontend so it can render with L.geoJSON().
+func (s *Server) handleRegions(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-cache")
+	if s.Config == nil {
+		w.Write([]byte(`{"type":"FeatureCollection","features":[]}`))
+		return
 	}
-	w.Write([]byte("]"))
+	_ = json.NewEncoder(w).Encode(s.Config.Regions)
 }
 
 func firstNonEmpty(ss ...string) string {
@@ -241,7 +285,6 @@ func withLogging(h http.Handler) http.Handler {
 		start := time.Now()
 		lw := &loggingWriter{ResponseWriter: w, status: 200}
 		h.ServeHTTP(lw, r)
-		// Skip noisy paths
 		if strings.HasPrefix(r.URL.Path, "/api/aircraft") || strings.HasPrefix(r.URL.Path, "/tile/") {
 			return
 		}

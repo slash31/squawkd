@@ -2,18 +2,17 @@ package enrich
 
 import "strings"
 
-// KnownCategory returns a category override for specific hex ranges / hex lists
-// that are known a priori. These bypass FlightAware entirely and cost nothing.
+// militaryHexBlock returns "military" when the given (lowercase) hex falls
+// inside one of the well-known military ICAO hex blocks. These ranges are
+// international convention and not user-tunable; per-airframe overrides
+// belong in config.json's classifications.hex_overrides instead.
 //
-// Extend freely as you identify airframes (easiest source: adsbexchange.com
-// Aircraft DB, github.com/Mictronics/readsb's aircraft.csv, FAA N-Number
-// registry, crowd-sourced hex lists).
-func KnownCategory(hex string) string {
-	hex = strings.ToLower(hex)
+// Extend with new blocks as you confirm them — the Mictronics readsb
+// aircraft.csv and adsbexchange's database are good sources.
+func militaryHexBlock(hex string) string {
 	if hex == "" {
 		return ""
 	}
-	// Military hex blocks — set membership is stable, no registry lookup.
 	if hexInRange(hex, 0xAE0000, 0xAFFFFF) {
 		return "military" // US DoD
 	}
@@ -23,26 +22,7 @@ func KnownCategory(hex string) string {
 	if hexInRange(hex, 0x3F8000, 0x3FFFFF) {
 		return "military" // Germany
 	}
-	// Hand-curated seed list. The values are illustrative — when you
-	// confirm a specific airframe (e.g., via FlightAware returning
-	// "LAPD Air Support"), its hex gets written to the classifications
-	// cache automatically and doesn't need to appear here.
-	if cat, ok := seedHex[hex]; ok {
-		return cat
-	}
 	return ""
-}
-
-// Small seed list of confirmed LE / fire assets. Extend as you verify.
-var seedHex = map[string]string{
-	// LAPD Air Support Division — representative entries. Add more as confirmed.
-	"a1f48f": "police", // the airframe the user identified via FlightAware
-	// LA County Sheriff (Aero Bureau) — examples.
-	// "a......": "police",
-	// CalFire air tankers / OV-10 Broncos — examples.
-	// "a......": "fire",
-	// US Coast Guard helicopters — examples.
-	// "a......": "military", // technically CG but mil class is closest
 }
 
 func hexInRange(hex string, lo, hi int) bool {
